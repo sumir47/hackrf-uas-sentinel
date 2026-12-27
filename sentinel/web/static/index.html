@@ -1,0 +1,171 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>HackRF UAS Sentinel — RF Airspace Console</title>
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <!-- HEADER -->
+    <header class="topbar">
+      <div class="brand">
+        <div class="brand-dot" id="wsDot" title="WebSocket status"></div>
+        <div>
+          <h1>HACKRF UAS SENTINEL</h1>
+          <div class="subtitle" id="hwSubtitle">Initializing backend...</div>
+        </div>
+      </div>
+
+      <div class="controls-bar">
+        <select id="modeSelect" class="ctrl-select" title="Scan Mode">
+          <option value="unified">Mode: Unified Multi-Band</option>
+          <option value="dji_priority">Mode: DJI OcuSync Priority</option>
+          <option value="fpv_58">Mode: 5.8 GHz FPV + DJI</option>
+          <option value="rc_fhss">Mode: RC FHSS (433/868/915/2.4)</option>
+        </select>
+        <select id="sourceSelect" class="ctrl-select" title="SDR Backend">
+          <option value="auto">SDR: Auto HackRF</option>
+          <option value="libhackrf">SDR: libhackrf (Native)</option>
+          <option value="cli">SDR: hackrf_transfer CLI</option>
+          <option value="simulator">SDR: RF Simulator</option>
+        </select>
+        <button id="btnStart" class="btn btn-start">▶ START</button>
+        <button id="btnStop" class="btn btn-stop" disabled>■ STOP</button>
+        <button id="btnReset" class="btn btn-neutral">CLEAR</button>
+        <button id="btnAudio" class="btn btn-neutral" title="Toggle Web Audio & Voice Alerts">🔊 AUDIO: OFF</button>
+      </div>
+    </header>
+
+    <!-- THREAT BANNER -->
+    <section class="threat-banner state-clear" id="threatBanner">
+      <div class="banner-main">
+        <span class="banner-state" id="bannerState">STANDBY</span>
+        <span class="banner-detail" id="bannerDetail">Connect HackRF One or switch SDR to RF Simulator</span>
+      </div>
+      <div class="banner-metrics">
+        <div class="metric"><span class="m-label">CONTACTS</span><span class="m-val" id="statContacts">0</span></div>
+        <div class="metric"><span class="m-label">DRONEID</span><span class="m-val" id="statDroneId">0</span></div>
+        <div class="metric"><span class="m-label">WI-FI REJ</span><span class="m-val" id="statWifi">0</span></div>
+        <div class="metric"><span class="m-label">CYCLE</span><span class="m-val" id="statCycle">—</span></div>
+        <div class="metric"><span class="m-label">ACTIVITY</span><span class="m-val m-act" id="statActivity">STANDBY</span></div>
+      </div>
+    </section>
+
+    <!-- MAIN WORKSPACE GRID -->
+    <main class="main-grid">
+      <!-- LEFT COLUMN: SPECTRUM + WATERFALL + CONTACTS -->
+      <div class="col-left">
+        <section class="card spectrum-card">
+          <div class="card-header">
+            <div class="card-title">LIVE SPECTRUM &amp; WATERFALL</div>
+            <div class="band-pills" id="bandPills">
+              <button class="pill active" data-band="5.8GHz">5.8 GHz</button>
+              <button class="pill" data-band="2.4GHz">2.4 GHz</button>
+              <button class="pill" data-band="DJI_2.4G">DJI 2.4G</button>
+              <button class="pill" data-band="DJI_5.8G">DJI 5.8G</button>
+              <button class="pill" data-band="915MHz">915 MHz</button>
+              <button class="pill" data-band="868MHz">868 MHz</button>
+              <button class="pill" data-band="433MHz">433 MHz</button>
+              <button class="pill" data-band="AUTO">LIVE AUTO</button>
+            </div>
+          </div>
+          <div class="spectrum-meta">
+            <span id="specInfo">Waiting for RF sweep...</span>
+            <span class="legend">
+              <i class="lg-sig"></i>PSD &nbsp;
+              <i class="lg-peak"></i>Peak Hold &nbsp;
+              <i class="lg-nf"></i>Noise Floor
+            </span>
+          </div>
+          <canvas id="spectrumCanvas" class="canvas-spec" width="900" height="220"></canvas>
+          <canvas id="waterfallCanvas" class="canvas-wf" width="900" height="190"></canvas>
+        </section>
+
+        <section class="card contacts-card">
+          <div class="card-header">
+            <div class="card-title">ACTIVE UAS CONTACTS</div>
+            <span class="muted-small" id="contactsHint">Sorted by threat state &amp; confidence</span>
+          </div>
+          <div class="table-wrap">
+            <table class="contacts-table">
+              <thead>
+                <tr>
+                  <th>STATE</th>
+                  <th>TYPE</th>
+                  <th>SIGNAL / IDENTITY</th>
+                  <th>FREQ (MHz)</th>
+                  <th>BW (MHz)</th>
+                  <th>SNR</th>
+                  <th>CONF</th>
+                  <th>HITS</th>
+                </tr>
+              </thead>
+              <tbody id="contactsBody">
+                <tr><td colspan="8" class="empty-row">No active UAS contacts detected.</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </section>
+      </div>
+
+      <!-- RIGHT COLUMN: DJI TELEMETRY RADAR + RF CONTROLS + EVENT LOG -->
+      <div class="col-right">
+        <section class="card radar-card">
+          <div class="card-header">
+            <div class="card-title">DJI DRONEID TELEMETRY &amp; RADAR</div>
+            <span class="badge-pill" id="droneIdBadge">O2 / O3 / O4</span>
+          </div>
+          <canvas id="radarCanvas" class="canvas-radar" width="420" height="220"></canvas>
+          <div id="telemetryDetails" class="telemetry-grid">
+            <div class="empty-tel">Listening for DJI OcuSync Zadoff-Chu DroneID bursts (15.36 MS/s)...</div>
+          </div>
+        </section>
+
+        <section class="card rf-card">
+          <div class="card-header">
+            <div class="card-title">HACKRF FRONT-END &amp; DETECTOR TUNING</div>
+            <button id="btnApplyRf" class="btn btn-sm btn-start">APPLY</button>
+          </div>
+          <div class="rf-grid">
+            <label class="rf-row">
+              <span>RF Amp (+14 dB)</span>
+              <input type="checkbox" id="chkAmp" checked />
+            </label>
+            <label class="rf-row">
+              <span>Suppress Wi-Fi APs</span>
+              <input type="checkbox" id="chkWifi" checked />
+            </label>
+            <label class="rf-row">
+              <span>LNA Gain: <strong id="valLna">32 dB</strong></span>
+              <input type="range" id="rngLna" min="0" max="40" step="8" value="32" />
+            </label>
+            <label class="rf-row">
+              <span>VGA Gain: <strong id="valVga">32 dB</strong></span>
+              <input type="range" id="rngVga" min="0" max="62" step="2" value="32" />
+            </label>
+            <label class="rf-row">
+              <span>FPV/OFDM SNR: <strong id="valSnr">9.5 dB</strong></span>
+              <input type="range" id="rngSnr" min="5" max="24" step="0.5" value="9.5" />
+            </label>
+            <label class="rf-row">
+              <span>DroneID Dwell: <strong id="valDwell">180 ms</strong></span>
+              <input type="range" id="rngDwell" min="40" max="600" step="20" value="180" />
+            </label>
+          </div>
+        </section>
+
+        <section class="card log-card">
+          <div class="card-header">
+            <div class="card-title">EVENT LOG</div>
+          </div>
+          <div class="event-log" id="eventLog"></div>
+        </section>
+      </div>
+    </main>
+  </div>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>
