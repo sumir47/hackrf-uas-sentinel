@@ -43,7 +43,8 @@ def test_engine_simulator_cycle_detects_all_drone_types():
     assert abs(o2["telemetry"]["latitude"] - 12.9716) < 0.05
 
 
-def test_fastapi_rest_and_websocket_endpoints():
+def test_fastapi_rest_and_websocket_endpoints(tmp_path, monkeypatch):
+    monkeypatch.setattr("sentinel.config.DEFAULT_CONFIG_PATH", tmp_path / "config.json")
     cfg = SentinelConfig(source="simulator", scan_mode="dji_priority")
     engine = SentinelEngine(cfg)
     app = create_app(engine, auto_start=False)

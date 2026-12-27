@@ -76,7 +76,7 @@ class FPVOFDMClassifier:
         snr_threshold_db: float = 9.5,
         fpv_min_bw_mhz: float = 3.0,
         fpv_max_bw_mhz: float = 12.5,
-        ofdm_min_bw_mhz: float = 8.5,
+        ofdm_min_bw_mhz: float = 7.5,
         ofdm_max_bw_mhz: float = 42.0,
         ofdm_flatness_max_db: float = 4.5,
     ) -> None:

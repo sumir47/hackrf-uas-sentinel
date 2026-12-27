@@ -300,6 +300,8 @@ def pack_o2_payload(telemetry: DroneIDTelemetry) -> bytes:
     scale_deg = 174533.0
     serial_b = telemetry.serial.encode("ascii")[:16].ljust(16, b"\x00")
     uuid_b = telemetry.uuid.encode("ascii")[:19].ljust(19, b"\x00")
+    # DJI DroneID v2 encodes yaw as signed centi-degrees in [-18000, +18000]
+    yaw_wrapped = ((telemetry.yaw_deg + 180.0) % 360.0) - 180.0
     body = struct.pack(
         "<BBBHh16siihhhhhhQiiiiBB19sB",
         88,  # packet_length (91 - 3)
@@ -315,7 +317,7 @@ def pack_o2_payload(telemetry: DroneIDTelemetry) -> bytes:
         int(round(telemetry.velocity_north_ms * 100.0)),
         int(round(telemetry.velocity_east_ms * 100.0)),
         int(round(telemetry.velocity_up_ms * 100.0)),
-        int(round(telemetry.yaw_deg * 100.0)),
+        int(round(yaw_wrapped * 100.0)),
         1700000000000,
         int(round(telemetry.pilot_latitude * scale_deg)),
         int(round(telemetry.pilot_longitude * scale_deg)),
