@@ -66,7 +66,7 @@ scripts\run.bat --simulate
 ## Field Tips for Detecting DJI with HackRF One
 
 1. **Antenna:** The stock ANT500 telescopic whip performs poorly at 5.8 GHz. Use a **dual-band 2.4 / 5.8 GHz omni or directional patch antenna** for reliable DJI detection.
-2. **Start in `DJI OcuSync Priority` mode:** Sweeps the exact DJI DroneID raster channels (`2414.5, 2429.5, 2444.5, 2459.5 MHz` and `5756.5, 5776.5, 5796.5, 5816.5 MHz`) at `15.36 MS/s` with `180 ms` dwell, plus 2.4 & 5.8 GHz wideband OFDM sweeps.
+2. **Start in `DJI OcuSync Priority` mode:** Sweeps the exact DJI DroneID raster channels (`2399.5, 2414.5, 2429.5, 2444.5, 2459.5 MHz` and `5756.5, 5776.5, 5796.5, 5816.5 MHz`) at `15.36 MS/s` with `350 ms` dwell and ±150 kHz crystal-drift CFO recovery, plus 2.4 & 5.8 GHz wideband OFDM sweeps.
 3. **RF Gain:** Start with **RF Amp ON (`+14 dB`), LNA `32 dB`, VGA `32 dB`**. Only turn RF Amp OFF if strong nearby transmitters overload the HackRF 8-bit ADC.
 4. **OcuSync 2 vs OcuSync 3/4:**
    - **O2** (Mini 2, Air 2, Air 2S, Mavic 2, DJI FPV): decodes full GPS coordinates, altitude, speed, pilot/home position, and serial number.
@@ -96,7 +96,7 @@ sentinel/
 └── web/
     ├── app.py                 # FastAPI REST API + WebSocket stream
     └── static/                # Zero-CDN offline dashboard (Spectrum, Waterfall, GPS Radar)
-tests/                         # 15 automated DSP, simulator, and API tests
+tests/                         # 16 automated DSP, CFO, simulator, and API tests
 ```
 
 ---
