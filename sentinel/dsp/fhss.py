@@ -8,7 +8,7 @@ from typing import Optional
 
 import numpy as np
 
-from sentinel.dsp.psd import PSDResult, extract_regions
+from sentinel.dsp.psd import PSDResult, compute_psd, extract_regions
 
 
 @dataclass(slots=True)
@@ -30,10 +30,9 @@ class FHSSDetection:
 class FHSSDetector:
     """Tracks narrowband/medium-band bursts across time to detect genuine FHSS hopping.
 
-    Unlike single-peak trackers that falsely label two alternating static APs
-    as hopping, this detector requires at least `hop_min_changes` distinct
-    frequency clusters (`>= 3` unique channels separated by `hop_min_delta_hz`)
-    inside the sliding history window.
+    Uses STFT time-sliced PSD analysis (so brief 2-5 ms 250/500 Hz ELRS/Crossfire
+    packets are not smeared by long averaging) and requires at least 3 distinct
+    frequency clusters + `hop_min_changes` sequential hops to reject static pairs.
     """
 
     def __init__(
@@ -66,6 +65,37 @@ class FHSSDetector:
             return "ELRS / FrSky 2.4GHz FHSS"
         return f"{band} FHSS"
 
+    def process_iq(
+        self,
+        band: str,
+        iq: np.ndarray,
+        center_freq_hz: float,
+        sample_rate_hz: float,
+        timestamp: float,
+        fft_size: int = 2048,
+        time_slices: int = 4,
+    ) -> Optional[FHSSDetection]:
+        """STFT-sliced FHSS detection directly on IQ (preserves brief 2-5 ms ELRS hops)."""
+        arr = np.asarray(iq, dtype=np.complex64)
+        min_slice = fft_size * 2
+        if arr.size < min_slice * 2 or time_slices <= 1:
+            psd = compute_psd(arr, center_freq_hz, sample_rate_hz, fft_size=fft_size)
+            return self.process_psd(band, psd, timestamp)
+
+        n_slices = min(time_slices, arr.size // min_slice)
+        slice_len = arr.size // n_slices
+        dt_slice = slice_len / max(sample_rate_hz, 1.0)
+        latest: Optional[FHSSDetection] = None
+        for i in range(n_slices):
+            seg = arr[i * slice_len : (i + 1) * slice_len]
+            psd = compute_psd(
+                seg, center_freq_hz, sample_rate_hz, fft_size=fft_size, max_segments=8
+            )
+            det = self.process_psd(band, psd, timestamp + i * dt_slice)
+            if det is not None:
+                latest = det
+        return latest
+
     def process_psd(
         self, band: str, psd: PSDResult, timestamp: float
     ) -> Optional[FHSSDetection]:
@@ -92,22 +122,18 @@ class FHSSDetector:
         if len(hist) < self.hop_min_changes + 1:
             return None
 
-        # Cluster observed frequencies into distinct channels separated by hop_min_delta_hz
         freqs = [entry[1] for entry in hist]
         clusters: list[float] = []
         for f in sorted(freqs):
             if not clusters or abs(f - clusters[-1]) >= self.hop_min_delta_hz:
                 clusters.append(f)
 
-        # Count sequential transitions across distinct frequencies
         hop_transitions = sum(
             1
             for i in range(1, len(freqs))
             if abs(freqs[i] - freqs[i - 1]) >= self.hop_min_delta_hz
         )
 
-        # Require BOTH >= 3 distinct channels AND >= hop_min_changes sequential hops
-        # (prevents 2 static alternating carriers from triggering FHSS)
         if len(clusters) < 3 or hop_transitions < self.hop_min_changes:
             return None
 

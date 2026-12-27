@@ -144,9 +144,11 @@ class LibHackRFSource(SDRSource):
         self._vga_gain = -1
         self._amp_enable: Optional[bool] = None
 
-        # Capture synchronization
+        # Capture synchronization (continuous RX stream across same-rate hops)
         self._lock = threading.Lock()
         self._capture_done = threading.Event()
+        self._streaming = False
+        self._collecting = False
         self._target_bytes = 0
         self._captured_chunks: list[bytes] = []
         self._captured_bytes = 0
@@ -206,6 +208,33 @@ class LibHackRFSource(SDRSource):
             self._error = f"{op} failed (code {rc})"
             raise RuntimeError(self._error)
 
+    def _stop_streaming(self) -> None:
+        with self._lock:
+            self._collecting = False
+            self._captured_chunks = []
+        if self._streaming and self._lib is not None and self._dev.value:
+            try:
+                self._lib.hackrf_stop_rx(self._dev)
+            except Exception:
+                pass
+            if hasattr(self._lib, "hackrf_is_streaming"):
+                deadline = time.monotonic() + 0.15
+                while (
+                    self._lib.hackrf_is_streaming(self._dev) == 1
+                    and time.monotonic() < deadline
+                ):
+                    time.sleep(0.002)
+            self._streaming = False
+
+    def _ensure_streaming(self) -> None:
+        if self._streaming or self._lib is None:
+            return
+        self._check(
+            self._lib.hackrf_start_rx(self._dev, self._cb_ref, None),
+            "hackrf_start_rx",
+        )
+        self._streaming = True
+
     def open(self) -> None:
         if self._is_open:
             return
@@ -224,6 +253,8 @@ class LibHackRFSource(SDRSource):
         self._lib = lib
         self._dev = dev
         self._is_open = True
+        self._streaming = False
+        self._collecting = False
         self._center_freq = 0
         self._sample_rate = 0
         self._lna_gain = -1
@@ -246,10 +277,7 @@ class LibHackRFSource(SDRSource):
     def close(self) -> None:
         if not self._is_open or self._lib is None:
             return
-        try:
-            self._lib.hackrf_stop_rx(self._dev)
-        except Exception:
-            pass
+        self._stop_streaming()
         try:
             self._lib.hackrf_close(self._dev)
         except Exception:
@@ -276,7 +304,13 @@ class LibHackRFSource(SDRSource):
         vga = _clamp_vga(vga_gain)
         amp = bool(amp_enable)
 
+        # Pause collection while retuning
+        with self._lock:
+            self._collecting = False
+
+        # Only stop/restart USB RX when changing sample rate
         if int(sample_rate_hz) != self._sample_rate:
+            self._stop_streaming()
             self._check(
                 lib.hackrf_set_sample_rate(self._dev, float(sample_rate_hz)),
                 "hackrf_set_sample_rate",
@@ -314,6 +348,9 @@ class LibHackRFSource(SDRSource):
                 "hackrf_set_freq",
             )
             self._center_freq = int(center_freq_hz)
+            # Brief PLL settle time when retuning on an active stream
+            if self._streaming:
+                time.sleep(0.012)
 
     def _rx_callback(self, transfer_ptr) -> int:
         transfer = transfer_ptr.contents
@@ -321,51 +358,46 @@ class LibHackRFSource(SDRSource):
         if nbytes <= 0:
             return 0
         with self._lock:
+            if not self._collecting:
+                return 0
             if self._captured_bytes >= self._target_bytes:
+                self._collecting = False
                 self._capture_done.set()
-                return -1
+                return 0
             need = min(nbytes, self._target_bytes - self._captured_bytes)
             chunk = ctypes.string_at(transfer.buffer, need)
             self._captured_chunks.append(chunk)
             self._captured_bytes += need
             if self._captured_bytes >= self._target_bytes:
+                self._collecting = False
                 self._capture_done.set()
-                return -1
         return 0
 
     def capture(self, num_samples: int, timeout_s: float = 3.0) -> IQChunk:
         if not self._is_open or self._lib is None:
             raise RuntimeError("LibHackRFSource is not open")
 
-        # Discard an 8192-sample PLL/filter settle prefix after tuning
+        self._ensure_streaming()
+
+        # Discard a small settle prefix so no pre-retune USB buffer leaks into capture
         settle_samples = 8192
         total_samples = int(num_samples) + settle_samples
+        t0 = time.time()
         with self._lock:
             self._target_bytes = total_samples * 2
             self._captured_chunks = []
             self._captured_bytes = 0
             self._capture_done.clear()
-
-        t0 = time.time()
-        self._check(
-            self._lib.hackrf_start_rx(self._dev, self._cb_ref, None),
-            "hackrf_start_rx",
-        )
+            self._collecting = True
 
         finished = self._capture_done.wait(timeout=timeout_s)
-        self._lib.hackrf_stop_rx(self._dev)
-
-        # Wait briefly for libhackrf USB thread to settle before next retune
-        if hasattr(self._lib, "hackrf_is_streaming"):
-            deadline = time.monotonic() + 0.15
-            while self._lib.hackrf_is_streaming(self._dev) == 1 and time.monotonic() < deadline:
-                time.sleep(0.002)
-
         with self._lock:
+            self._collecting = False
             raw_bytes = b"".join(self._captured_chunks)
             self._captured_chunks = []
 
         if not finished and len(raw_bytes) < 2 * max(1024, num_samples // 2):
+            self._stop_streaming()
             self._error = "HackRF RX capture timed out"
             raise TimeoutError(self._error)
 

@@ -211,6 +211,12 @@ class SentinelEngine:
         if not cfg.enabled:
             return
         freqs = list(cfg.freqs_24ghz) + list(cfg.freqs_58ghz)
+        # Bender (2022): DJI emits 12-20 consecutive bursts on the active channel
+        # before hopping. Visit recently active DroneID channels first.
+        active = getattr(self, "_active_dji_freqs", [])
+        if active:
+            freqs = [f for f in active if f in freqs] + [f for f in freqs if f not in active]
+        hit_freqs: list[int] = []
         for freq in freqs:
             if not self._running:
                 return
@@ -223,15 +229,18 @@ class SentinelEngine:
             frames = self._dji_detector.detect_and_decode(
                 chunk.iq, chunk.center_freq_hz, chunk.sample_rate_hz, chunk.timestamp
             )
+            if frames:
+                hit_freqs.append(int(freq))
             for fr in frames:
                 self.tracker.ingest_droneid(fr)
 
-            # Also reuse this capture for quick PSD visualization + OFDM check
             psd = compute_psd(
                 chunk.iq, chunk.center_freq_hz, chunk.sample_rate_hz, fft_size=1024
             )
             band_key = "DJI_2.4G" if freq < 3_000_000_000 else "DJI_5.8G"
             self._publish_spectrum(band_key, psd)
+        if hit_freqs:
+            self._active_dji_freqs = hit_freqs
 
     def _run_wideband_fpv_ofdm_pass(self, bands: tuple[str, ...]) -> None:
         cfg = self.config.fpv_ofdm
@@ -285,15 +294,20 @@ class SentinelEngine:
                 floors.append(psd.noise_floor_db)
                 raw_dets.extend(self._fpv_classifier.classify_psd(psd))
 
-                # Keep interior non-overlapping slice for panoramic band spectrum
                 half_keep = step * 0.5
                 mask = np.abs(psd.freqs_hz - c) <= half_keep
                 stitched_freqs.append(psd.freqs_hz[mask])
                 stitched_pwr.append(psd.power_db[mask])
 
-                # Also run 2.4 GHz narrowband FHSS check on the same IQ capture
                 if band == "2.4GHz" and self.config.fhss.enabled:
-                    fhss_det = self._fhss_detector.process_psd("2.4GHz", psd, chunk.timestamp)
+                    fhss_det = self._fhss_detector.process_iq(
+                        "2.4GHz",
+                        chunk.iq,
+                        chunk.center_freq_hz,
+                        chunk.sample_rate_hz,
+                        chunk.timestamp,
+                        fft_size=cfg.fft_size,
+                    )
                     if fhss_det is not None:
                         self.tracker.ingest_fhss(fhss_det, chunk.timestamp)
 
@@ -338,7 +352,14 @@ class SentinelEngine:
                 psd = compute_psd(
                     chunk.iq, chunk.center_freq_hz, chunk.sample_rate_hz, fft_size=cfg.fft_size
                 )
-                det = self._fhss_detector.process_psd(band_name, psd, chunk.timestamp)
+                det = self._fhss_detector.process_iq(
+                    band_name,
+                    chunk.iq,
+                    chunk.center_freq_hz,
+                    chunk.sample_rate_hz,
+                    chunk.timestamp,
+                    fft_size=cfg.fft_size,
+                )
                 if det is not None:
                     self.tracker.ingest_fhss(det, chunk.timestamp)
                 self._publish_spectrum(band_name, psd)

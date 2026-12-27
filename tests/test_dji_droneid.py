@@ -25,7 +25,7 @@ def _quantize_hackrf_int8(iq: np.ndarray) -> np.ndarray:
 def test_o2_payload_pack_unpack_and_crc():
     tel = DroneIDTelemetry(
         serial="1581F5BKD9988776",
-        product_type=59,
+        product_type=63,
         model_name="DJI Mini 2",
         latitude=28.6139,
         longitude=77.2090,
@@ -60,7 +60,7 @@ def test_o2_droneid_detect_and_decode_through_hackrf_int8_cfo_noise():
     rng = np.random.default_rng(99)
     tel = DroneIDTelemetry(
         serial="1581F5BKD2345678",
-        product_type=63,
+        product_type=66,
         model_name="DJI Air 2S",
         latitude=12.9716,
         longitude=77.5946,
@@ -92,6 +92,7 @@ def test_o2_droneid_detect_and_decode_through_hackrf_int8_cfo_noise():
     assert fr.dji_crc16_ok is True
     assert fr.telemetry is not None
     assert fr.telemetry.serial == "1581F5BKD2345678"
+    assert fr.telemetry.model_name == "DJI Air 2S"
     assert abs(fr.telemetry.latitude - 12.9716) < 1e-4
     assert abs(fr.cfo_hz - 2100.0) < 250.0
 
@@ -128,7 +129,7 @@ def test_high_cfo_58ghz_hackrf_crystal_drift_decodes_o2():
     rng = np.random.default_rng(505)
     tel = DroneIDTelemetry(
         serial="1581F5BKD5800001",
-        product_type=63,
+        product_type=66,
         model_name="DJI Air 2S",
         latitude=12.9716,
         longitude=77.5946,
@@ -161,3 +162,44 @@ def test_high_cfo_58ghz_hackrf_crystal_drift_decodes_o2():
     assert fr.telemetry is not None
     assert fr.telemetry.serial == "1581F5BKD5800001"
     assert abs(fr.cfo_hz - 48_500.0) < 350.0
+
+
+def test_legacy_8symbol_droneid_decodes_cleanly():
+    """Verify legacy 8-symbol DJI OcuSync frames (Mavic Pro / P4P) decode identically."""
+    rng = np.random.default_rng(606)
+    tel = DroneIDTelemetry(
+        serial="0M600LEG8SYM0001",
+        product_type=16,
+        model_name="DJI Mavic Pro",
+        latitude=19.0760,
+        longitude=72.8777,
+        altitude_m=80.0,
+        height_m=30.0,
+        velocity_north_ms=1.0,
+        velocity_east_ms=0.5,
+        velocity_up_ms=0.0,
+        yaw_deg=180.0,
+        pilot_latitude=19.0755,
+        pilot_longitude=72.8770,
+        home_latitude=19.0755,
+        home_longitude=72.8770,
+        sequence=12,
+        version=2,
+        uuid="MAVICPRO-8",
+    )
+    burst = synthesize_o2_droneid_burst(
+        tel, cfo_hz=-1200.0, snr_db=15.0, rng=rng, legacy_8sym=True
+    )
+    buf = (rng.normal(0, 0.03, 80_000) + 1j * rng.normal(0, 0.03, 80_000)).astype(np.complex64)
+    buf[18_000 : 18_000 + burst.size] += burst
+    iq = _quantize_hackrf_int8(buf)
+
+    det = DJIDroneIDDetector()
+    frames = det.detect_and_decode(iq, 2_414_500_000, int(FS_DRONEID), 1000.0)
+    assert len(frames) == 1
+    fr = frames[0]
+    assert fr.classification == "o2_plaintext"
+    assert fr.crc24a_ok is True and fr.dji_crc16_ok is True
+    assert fr.telemetry is not None
+    assert fr.telemetry.serial == "0M600LEG8SYM0001"
+    assert fr.telemetry.model_name == "DJI Mavic Pro"

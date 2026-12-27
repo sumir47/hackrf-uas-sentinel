@@ -66,10 +66,10 @@ scripts\run.bat --simulate
 ## Field Tips for Detecting DJI with HackRF One
 
 1. **Antenna:** The stock ANT500 telescopic whip performs poorly at 5.8 GHz. Use a **dual-band 2.4 / 5.8 GHz omni or directional patch antenna** for reliable DJI detection.
-2. **Start in `DJI OcuSync Priority` mode:** Sweeps the exact DJI DroneID raster channels (`2399.5, 2414.5, 2429.5, 2444.5, 2459.5 MHz` and `5756.5, 5776.5, 5796.5, 5816.5 MHz`) at `15.36 MS/s` with `350 ms` dwell and ±150 kHz crystal-drift CFO recovery, plus 2.4 & 5.8 GHz wideband OFDM sweeps.
+2. **Start in `DJI OcuSync Priority` mode:** Sweeps the complete paper-verified DJI DroneID raster channels (`2399.5, 2414.5, 2429.5, 2444.5, 2459.5, 2474.5 MHz` and `5741.5, 5756.5, 5771.5, 5776.5, 5786.5, 5796.5, 5801.5, 5816.5, 5831.5 MHz`) at `15.36 MS/s` with `350 ms` dwell, unified modern 9-symbol + legacy 8-symbol decoding, ±150 kHz crystal-drift CFO recovery, and active-channel priority, plus 2.4 & 5.8 GHz wideband OFDM sweeps.
 3. **RF Gain:** Start with **RF Amp ON (`+14 dB`), LNA `32 dB`, VGA `32 dB`**. Only turn RF Amp OFF if strong nearby transmitters overload the HackRF 8-bit ADC.
 4. **OcuSync 2 vs OcuSync 3/4:**
-   - **O2** (Mini 2, Air 2, Air 2S, Mavic 2, DJI FPV): decodes full GPS coordinates, altitude, speed, pilot/home position, and serial number.
+   - **O2** (Mini 2, Air 2, Air 2S, Mavic 2, Mavic Pro, DJI FPV): decodes full GPS coordinates, altitude, speed, pilot/home position, and serial number.
    - **O3/O4** (Mavic 3, Mini 3/4 Pro, Air 3, Avata 2): DroneID payloads are encrypted, so the detector verifies the Zadoff-Chu PHY + double CRC and raises a confirmed **`DJI_DRONEID_O4`** alert with zero Wi-Fi false positives.
 
 ---
@@ -82,22 +82,31 @@ sentinel/
 ├── cli.py                     # CLI & server launcher (--simulate, --headless, --mode)
 ├── hardware/
 │   ├── base.py                # SDRSource abstraction
-│   ├── libhackrf.py           # Cross-platform ctypes libhackrf driver + CLI fallback
+│   ├── libhackrf.py           # Continuous ctypes libhackrf driver + CLI fallback
 │   └── simulator.py           # Realistic int8 IQ simulator (DJI O2/O4, FPV, OFDM, ELRS)
 ├── dsp/
 │   ├── psd.py                 # Hann/Welch PSD, DC-notch interpolation, 5th-pct noise floor
-│   ├── lte_turbo.py           # Pure-Python 3GPP TS 36.212 LTE Turbo FEC (K=1408, E=7200) + CRC-24A
-│   ├── dji_droneid.py         # DJI OcuSync ZC root600/147 PHY detector + O2 telemetry decoder
+│   ├── lte_turbo.py           # Pure-Python 3GPP TS 36.212 LTE Turbo FEC (K=1408, F1=43, F2=88) + CRC-24A
+│   ├── dji_droneid.py         # Unified 9/8-sym DJI OcuSync ZC PHY + ±150 kHz CFO + O2 telemetry decoder
 │   ├── fpv_ofdm.py            # 5.8 GHz Analog FPV vs DJI OFDM classifier + Wi-Fi clutter hints
-│   └── fhss.py                # Multi-band RC FHSS hop cluster detector
+│   └── fhss.py                # STFT time-sliced multi-band RC FHSS hop cluster detector
 ├── engine/
 │   ├── tracker.py             # Thread-safe contact tracker, confidence hysteresis, GPS trails
-│   └── scanner.py             # Multi-band scan scheduler & live WebSocket broadcaster
+│   └── scanner.py             # Multi-band scan scheduler, active-channel lock-on & WS broadcaster
 └── web/
     ├── app.py                 # FastAPI REST API + WebSocket stream
     └── static/                # Zero-CDN offline dashboard (Spectrum, Waterfall, GPS Radar)
-tests/                         # 16 automated DSP, CFO, simulator, and API tests
+tests/                         # 19 automated DSP, CFO, legacy 8-sym, STFT FHSS, driver & API tests
 ```
+
+---
+
+## Research & Technical References
+
+- **Schiller et al. (NDSS 2023)** — *Drone Security and the Mysterious Case of DJI's DroneID* (`RUB-SysSec/DroneSecurity`): OcuSync PHY structure, 9/8-symbol OFDM layout, QPSK quadrant handling, product-type table, Gold sequence (`0x12345678`).
+- **Bender (2022, arXiv:2207.10795)** — *DJI Drone IDs Are Not Encrypted*: 2.4 & 5.8 GHz 13-channel frequency raster and 12–20 burst dwell behavior before hopping.
+- **3GPP TS 36.212** & **`ttsou/turbofec`** — LTE Turbo interleaver (`K=1408, f1=43, f2=88`), RSC (`013/015`), sub-block interleaving & `RV=0` rate matching (`E=7200`), CRC-24A (`0x1864CFB`).
+- **STFT / Blind UAV FHSS & OFDM RF Detection Literature** — Time-sliced STFT burst tracking for rapid FHSS RC links (ELRS/Crossfire) and spectral flatness separation of wideband OFDM vs FM FPV carriers.
 
 ---
 

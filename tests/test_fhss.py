@@ -43,3 +43,23 @@ def test_two_alternating_static_carriers_do_not_trigger_fhss():
 
     # Only 2 distinct clusters -> rejected!
     assert result is None
+
+
+def test_stft_process_iq_detects_fast_hops_within_single_capture():
+    """Verify STFT slicing detects a fast-hopping ELRS transmitter jumping 4 times inside one 40 ms capture."""
+    rng = np.random.default_rng(23)
+    det = FHSSDetector(snr_threshold_db=9.0, hop_min_delta_hz=350_000.0, hop_min_changes=3)
+    fc, sr, slice_n = 915_000_000.0, 10_000_000.0, 16_384
+    offsets = [-3_000_000.0, 1_500_000.0, -900_000.0, 2_700_000.0]
+
+    slices = []
+    for off in offsets:
+        seg = (rng.normal(0, 0.02, slice_n) + 1j * rng.normal(0, 0.02, slice_n)).astype(np.complex64)
+        seg += _synth_bandlimited_ofdm(slice_n, sr, off, bw_hz=450_000.0, amplitude=0.20, rng=rng)
+        slices.append(seg)
+    iq = np.concatenate(slices)
+
+    result = det.process_iq("915MHz", iq, fc, sr, timestamp=300.0, fft_size=2048, time_slices=4)
+    assert result is not None
+    assert result.distinct_channels >= 4
+    assert result.hop_count >= 3

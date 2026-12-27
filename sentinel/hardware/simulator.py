@@ -160,7 +160,7 @@ class SimulatedHackRFSource(SDRSource):
             lon = 77.5946 + radius_deg * math.cos(angle)
             tel = DroneIDTelemetry(
                 serial="1581F5BKD2345678",
-                product_type=63,
+                product_type=66,
                 model_name="DJI Air 2S",
                 latitude=lat,
                 longitude=lon,
