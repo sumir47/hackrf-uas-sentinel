@@ -138,11 +138,11 @@ class LibHackRFSource(SDRSource):
         self._board_name = "HackRF One"
         self._serial = ""
         self._error = ""
-        self._center_freq = 2_429_500_000
-        self._sample_rate = 15_360_000
-        self._lna_gain = 32
-        self._vga_gain = 32
-        self._amp_enable = True
+        self._center_freq = 0
+        self._sample_rate = 0
+        self._lna_gain = -1
+        self._vga_gain = -1
+        self._amp_enable: Optional[bool] = None
 
         # Capture synchronization
         self._lock = threading.Lock()
@@ -177,6 +177,12 @@ class LibHackRFSource(SDRSource):
         lib.hackrf_start_rx.restype = ctypes.c_int
         lib.hackrf_stop_rx.argtypes = [ctypes.c_void_p]
         lib.hackrf_stop_rx.restype = ctypes.c_int
+        if hasattr(lib, "hackrf_is_streaming"):
+            lib.hackrf_is_streaming.argtypes = [ctypes.c_void_p]
+            lib.hackrf_is_streaming.restype = ctypes.c_int
+        if hasattr(lib, "hackrf_set_antenna_enable"):
+            lib.hackrf_set_antenna_enable.argtypes = [ctypes.c_void_p, ctypes.c_uint8]
+            lib.hackrf_set_antenna_enable.restype = ctypes.c_int
         if hasattr(lib, "hackrf_board_id_read"):
             lib.hackrf_board_id_read.argtypes = [
                 ctypes.c_void_p,
@@ -195,6 +201,11 @@ class LibHackRFSource(SDRSource):
             ]
             lib.hackrf_set_baseband_filter_bandwidth.restype = ctypes.c_int
 
+    def _check(self, rc: int, op: str) -> None:
+        if rc != HACKRF_SUCCESS:
+            self._error = f"{op} failed (code {rc})"
+            raise RuntimeError(self._error)
+
     def open(self) -> None:
         if self._is_open:
             return
@@ -203,10 +214,7 @@ class LibHackRFSource(SDRSource):
             self._error = "libhackrf shared library not found"
             raise RuntimeError(self._error)
         self._bind_prototypes(lib)
-        rc = lib.hackrf_init()
-        if rc != HACKRF_SUCCESS:
-            self._error = f"hackrf_init failed (code {rc})"
-            raise RuntimeError(self._error)
+        self._check(lib.hackrf_init(), "hackrf_init")
         dev = ctypes.c_void_p(0)
         rc = lib.hackrf_open(ctypes.byref(dev))
         if rc != HACKRF_SUCCESS or not dev.value:
@@ -216,7 +224,16 @@ class LibHackRFSource(SDRSource):
         self._lib = lib
         self._dev = dev
         self._is_open = True
+        self._center_freq = 0
+        self._sample_rate = 0
+        self._lna_gain = -1
+        self._vga_gain = -1
+        self._amp_enable = None
         self._error = ""
+
+        # Explicitly disable DC antenna bias-T power on startup
+        if hasattr(lib, "hackrf_set_antenna_enable"):
+            lib.hackrf_set_antenna_enable(self._dev, 0)
 
         # Read board ID if supported
         if hasattr(lib, "hackrf_board_id_read"):
@@ -257,27 +274,46 @@ class LibHackRFSource(SDRSource):
         lib = self._lib
         lna = _clamp_lna(lna_gain)
         vga = _clamp_vga(vga_gain)
+        amp = bool(amp_enable)
 
-        if sample_rate_hz != self._sample_rate or not self._is_open:
-            lib.hackrf_set_sample_rate(self._dev, float(sample_rate_hz))
+        if int(sample_rate_hz) != self._sample_rate:
+            self._check(
+                lib.hackrf_set_sample_rate(self._dev, float(sample_rate_hz)),
+                "hackrf_set_sample_rate",
+            )
             if hasattr(lib, "hackrf_compute_baseband_filter_bw_round_down_lt") and hasattr(
                 lib, "hackrf_set_baseband_filter_bandwidth"
             ):
                 bw = lib.hackrf_compute_baseband_filter_bw_round_down_lt(
                     int(sample_rate_hz * 0.78)
                 )
-                lib.hackrf_set_baseband_filter_bandwidth(self._dev, bw)
+                self._check(
+                    lib.hackrf_set_baseband_filter_bandwidth(self._dev, bw),
+                    "hackrf_set_baseband_filter_bandwidth",
+                )
             self._sample_rate = int(sample_rate_hz)
 
-        lib.hackrf_set_amp_enable(self._dev, 1 if amp_enable else 0)
-        lib.hackrf_set_lna_gain(self._dev, lna)
-        lib.hackrf_set_vga_gain(self._dev, vga)
-        lib.hackrf_set_freq(self._dev, int(center_freq_hz))
+        if amp != self._amp_enable:
+            self._check(
+                lib.hackrf_set_amp_enable(self._dev, 1 if amp else 0),
+                "hackrf_set_amp_enable",
+            )
+            self._amp_enable = amp
 
-        self._center_freq = int(center_freq_hz)
-        self._lna_gain = lna
-        self._vga_gain = vga
-        self._amp_enable = bool(amp_enable)
+        if lna != self._lna_gain:
+            self._check(lib.hackrf_set_lna_gain(self._dev, lna), "hackrf_set_lna_gain")
+            self._lna_gain = lna
+
+        if vga != self._vga_gain:
+            self._check(lib.hackrf_set_vga_gain(self._dev, vga), "hackrf_set_vga_gain")
+            self._vga_gain = vga
+
+        if int(center_freq_hz) != self._center_freq:
+            self._check(
+                lib.hackrf_set_freq(self._dev, int(center_freq_hz)),
+                "hackrf_set_freq",
+            )
+            self._center_freq = int(center_freq_hz)
 
     def _rx_callback(self, transfer_ptr) -> int:
         transfer = transfer_ptr.contents
@@ -301,8 +337,8 @@ class LibHackRFSource(SDRSource):
         if not self._is_open or self._lib is None:
             raise RuntimeError("LibHackRFSource is not open")
 
-        # Discard a tiny 4096-sample settle prefix after tuning
-        settle_samples = 4096
+        # Discard an 8192-sample PLL/filter settle prefix after tuning
+        settle_samples = 8192
         total_samples = int(num_samples) + settle_samples
         with self._lock:
             self._target_bytes = total_samples * 2
@@ -311,13 +347,19 @@ class LibHackRFSource(SDRSource):
             self._capture_done.clear()
 
         t0 = time.time()
-        rc = self._lib.hackrf_start_rx(self._dev, self._cb_ref, None)
-        if rc != HACKRF_SUCCESS:
-            self._error = f"hackrf_start_rx failed (code {rc})"
-            raise RuntimeError(self._error)
+        self._check(
+            self._lib.hackrf_start_rx(self._dev, self._cb_ref, None),
+            "hackrf_start_rx",
+        )
 
         finished = self._capture_done.wait(timeout=timeout_s)
         self._lib.hackrf_stop_rx(self._dev)
+
+        # Wait briefly for libhackrf USB thread to settle before next retune
+        if hasattr(self._lib, "hackrf_is_streaming"):
+            deadline = time.monotonic() + 0.15
+            while self._lib.hackrf_is_streaming(self._dev) == 1 and time.monotonic() < deadline:
+                time.sleep(0.002)
 
         with self._lock:
             raw_bytes = b"".join(self._captured_chunks)

@@ -121,3 +121,43 @@ def test_pure_noise_produces_zero_false_positives():
     det = DJIDroneIDDetector()
     frames = det.detect_and_decode(noise, 2_429_500_000, int(FS_DRONEID), 1000.0)
     assert frames == []
+
+
+def test_high_cfo_58ghz_hackrf_crystal_drift_decodes_o2():
+    """Verify decoding succeeds at +48.5 kHz CFO (~8.4 ppm at 5.8 GHz, >3 OFDM subcarriers)."""
+    rng = np.random.default_rng(505)
+    tel = DroneIDTelemetry(
+        serial="1581F5BKD5800001",
+        product_type=63,
+        model_name="DJI Air 2S",
+        latitude=12.9716,
+        longitude=77.5946,
+        altitude_m=940.0,
+        height_m=55.0,
+        velocity_north_ms=2.0,
+        velocity_east_ms=1.5,
+        velocity_up_ms=0.0,
+        yaw_deg=45.0,
+        pilot_latitude=12.9708,
+        pilot_longitude=77.5938,
+        home_latitude=12.9708,
+        home_longitude=77.5938,
+        sequence=88,
+        version=2,
+        uuid="DRIFT-58G",
+    )
+    burst = synthesize_o2_droneid_burst(tel, cfo_hz=48_500.0, snr_db=14.0, rng=rng)
+    buf = (rng.normal(0, 0.03, 90_000) + 1j * rng.normal(0, 0.03, 90_000)).astype(np.complex64)
+    buf[22_000 : 22_000 + burst.size] += burst
+    iq = _quantize_hackrf_int8(buf)
+
+    det = DJIDroneIDDetector()
+    frames = det.detect_and_decode(iq, 5_776_500_000, int(FS_DRONEID), 1000.0)
+    assert len(frames) == 1
+    fr = frames[0]
+    assert fr.classification == "o2_plaintext"
+    assert fr.crc24a_ok is True
+    assert fr.dji_crc16_ok is True
+    assert fr.telemetry is not None
+    assert fr.telemetry.serial == "1581F5BKD5800001"
+    assert abs(fr.cfo_hz - 48_500.0) < 350.0

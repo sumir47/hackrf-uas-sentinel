@@ -453,11 +453,37 @@ class DJIDroneIDDetector:
         return cfo_hz, float(np.mean(scores[1:]))
 
     @staticmethod
+    def _resolve_integer_cfo_shift(
+        symbols_fd: np.ndarray, max_shift_bins: int = 10
+    ) -> tuple[int, float]:
+        """Resolve integer subcarrier offset (±150 kHz for ±10 bins) using ZC root 600.
+
+        HackRF One crystals can drift ±20 ppm (~±116 kHz at 5.8 GHz), shifting OFDM
+        subcarriers by several integer bins beyond the ±7.5 kHz CP fractional range.
+        """
+        sym3 = symbols_fd[3]
+        best_shift = 0
+        best_score = -1.0
+        z600 = _ZC600_FD
+        z600_norm = math.sqrt(float(np.vdot(z600, z600).real))
+        for shift in range(-max_shift_bins, max_shift_bins + 1):
+            shifted_idx = CARRIER_INDICES + shift
+            if shifted_idx[0] < 0 or shifted_idx[-1] >= FFT_SIZE:
+                continue
+            rx = sym3[shifted_idx]
+            rx_norm = math.sqrt(float(np.vdot(rx, rx).real))
+            score = abs(complex(np.vdot(rx, z600))) / max(rx_norm * z600_norm, 1e-20)
+            if score > best_score:
+                best_score = score
+                best_shift = shift
+        return best_shift, best_score
+
+    @staticmethod
     def _extract_and_equalize(
-        samples: np.ndarray, start: int, cfo_hz: float
-    ) -> tuple[np.ndarray, float, float]:
+        samples: np.ndarray, start: int, frac_cfo_hz: float
+    ) -> tuple[np.ndarray, float, float, float]:
         burst = samples[start : start + BURST_SAMPLES].astype(np.complex128)
-        phase = np.exp(-2j * np.pi * cfo_hz / FS_DRONEID * np.arange(BURST_SAMPLES))
+        phase = np.exp(-2j * np.pi * frac_cfo_hz / FS_DRONEID * np.arange(BURST_SAMPLES))
         burst *= phase
 
         symbols_fd = np.empty((9, FFT_SIZE), dtype=np.complex128)
@@ -467,6 +493,21 @@ class DJIDroneIDDetector:
             useful = burst[offset + cp_i : offset + cp_i + FFT_SIZE]
             symbols_fd[idx] = np.fft.fftshift(np.fft.fft(useful))
             offset += FFT_SIZE + cp_i
+
+        # Resolve any integer subcarrier CFO shift (handles up to ±150 kHz HackRF drift!)
+        int_shift, _ = DJIDroneIDDetector._resolve_integer_cfo_shift(symbols_fd, max_shift_bins=10)
+        total_cfo_hz = frac_cfo_hz + int_shift * (FS_DRONEID / FFT_SIZE)
+        if int_shift != 0:
+            # Re-extract burst with exact total CFO (also fixes inter-symbol phase rotation!)
+            burst = samples[start : start + BURST_SAMPLES].astype(np.complex128)
+            phase = np.exp(-2j * np.pi * total_cfo_hz / FS_DRONEID * np.arange(BURST_SAMPLES))
+            burst *= phase
+            offset = 0
+            for idx, cp_len in enumerate(CP_LENGTHS):
+                cp_i = int(cp_len)
+                useful = burst[offset + cp_i : offset + cp_i + FFT_SIZE]
+                symbols_fd[idx] = np.fft.fftshift(np.fft.fft(useful))
+                offset += FFT_SIZE + cp_i
 
         rx4 = symbols_fd[3, CARRIER_INDICES]
         rx6 = symbols_fd[5, CARRIER_INDICES]
@@ -495,7 +536,56 @@ class DJIDroneIDDetector:
         guard = np.r_[40:180, 844:984]
         out_pow = float(np.mean(np.abs(symbols_fd[DATA_SYMBOLS][:, guard]) ** 2))
         snr_db = 10.0 * math.log10(max(in_pow / max(out_pow, 1e-18) - 1.0, 0.1))
-        return equalized, min(zc600_fd_score, zc147_fd_score), snr_db
+        return equalized, min(zc600_fd_score, zc147_fd_score), snr_db, total_cfo_hz
+
+    def _find_cp_candidates(self, samples: np.ndarray) -> list[tuple[int, float]]:
+        """CFO-immune sliding cyclic-prefix burst finder (works even at ±150 kHz drift).
+
+        Because conj(x[n]) * x[n + 1024] has constant phase regardless of CFO,
+        summing the 72-sample CP correlation across the 8 interior symbols locates
+        DroneID bursts even when HackRF crystal drift blinds time-domain ZC matching.
+        """
+        n = samples.size
+        if n < BURST_SAMPLES + 64:
+            return []
+        cp_len = 72
+        prod = np.conj(samples[:-FFT_SIZE]) * samples[FFT_SIZE:]
+        power = (samples.real * samples.real + samples.imag * samples.imag).astype(np.float64)
+
+        # Sliding 72-sample CP correlation via cumulative sums
+        c_re = np.concatenate(([0.0], np.cumsum(prod.real, dtype=np.float64)))
+        c_im = np.concatenate(([0.0], np.cumsum(prod.imag, dtype=np.float64)))
+        c_pw = np.concatenate(([0.0], np.cumsum(power, dtype=np.float64)))
+
+        m = n - FFT_SIZE - cp_len
+        if m <= BURST_SAMPLES:
+            return []
+        win_re = c_re[cp_len : cp_len + m] - c_re[:m]
+        win_im = c_im[cp_len : cp_len + m] - c_im[:m]
+        e_left = c_pw[cp_len : cp_len + m] - c_pw[:m]
+        e_right = c_pw[FFT_SIZE + cp_len : FFT_SIZE + cp_len + m] - c_pw[FFT_SIZE : FFT_SIZE + m]
+        sym_cp = np.hypot(win_re, win_im) / np.sqrt(np.maximum(e_left * e_right, 1e-20))
+
+        # Average CP score at the exact start of symbols 1..8 (step = 1096 samples)
+        valid_len = m - (BURST_SAMPLES - FFT_SIZE - cp_len)
+        if valid_len <= 0:
+            return []
+        burst_score = np.zeros(valid_len, dtype=np.float64)
+        offset = int(FFT_SIZE + CP_LENGTHS[0])  # symbol 1 start = 1104
+        for s_idx in range(1, 9):
+            burst_score += sym_cp[offset : offset + valid_len]
+            offset += FFT_SIZE + int(CP_LENGTHS[s_idx])
+        burst_score /= 8.0
+
+        peaks, props = find_peaks(
+            burst_score,
+            height=self.cp_score_threshold,
+            distance=BURST_SAMPLES // 2,
+        )
+        if peaks.size == 0:
+            return []
+        order = np.argsort(props["peak_heights"])[::-1][: self.max_candidates_per_chunk]
+        return [(int(peaks[i]), float(props["peak_heights"][i])) for i in order]
 
     def detect_and_decode(
         self,
@@ -504,16 +594,15 @@ class DJIDroneIDDetector:
         sample_rate_hz: int,
         timestamp: float,
     ) -> list[DroneIDFrame]:
-        """Scan an IQ buffer (must be ~15.36 MS/s) for DJI DroneID bursts."""
+        """Scan an IQ buffer (~15.36 MS/s) for DJI DroneID bursts (robust to ±150 kHz CFO)."""
         if abs(sample_rate_hz - FS_DRONEID) > 50_000:
             return []
         samples = np.asarray(iq, dtype=np.complex64)
         if samples.size < BURST_SAMPLES + 128:
             return []
 
-        # Fast FFT-based normalized ZC-root600 matched filter
+        # Stage 1A: Fast FFT-based normalized ZC-root600 matched filter (optimal at low CFO)
         corr = np.abs(fftconvolve(samples, _ZC600_MATCHED, mode="valid"))
-        # Sliding 1024-sample energy normalization using cumulative sum
         power = samples.real * samples.real + samples.imag * samples.imag
         csum = np.concatenate(([0.0], np.cumsum(power, dtype=np.float64)))
         win_energy = csum[FFT_SIZE:] - csum[:-FFT_SIZE]
@@ -524,27 +613,34 @@ class DJIDroneIDDetector:
             height=self.zc_peak_threshold,
             distance=BURST_SAMPLES // 2,
         )
-        if peaks.size == 0:
+
+        # Collect candidate burst start offsets (rough_start, initial_score)
+        candidates: list[tuple[int, float]] = []
+        if peaks.size > 0:
+            order = np.argsort(props["peak_heights"])[::-1][: self.max_candidates_per_chunk]
+            for idx in order:
+                rough_start = int(peaks[idx]) - ROOT600_USEFUL_OFFSET
+                if 0 <= rough_start <= samples.size - BURST_SAMPLES:
+                    candidates.append((rough_start, float(props["peak_heights"][idx])))
+
+        # Stage 1B: CFO-immune CP burst finder fallback (catches bursts at ±7.5..±150 kHz CFO)
+        for cp_start, cp_h in self._find_cp_candidates(samples):
+            if all(abs(cp_start - prev_s) > BURST_SAMPLES // 2 for prev_s, _ in candidates):
+                candidates.append((cp_start, cp_h))
+
+        candidates = candidates[: self.max_candidates_per_chunk]
+        if not candidates:
             return []
 
-        # Rank top candidates by ZC correlation height
-        order = np.argsort(props["peak_heights"])[::-1][: self.max_candidates_per_chunk]
         frames: list[DroneIDFrame] = []
-
-        for idx in order:
-            peak_pos = int(peaks[idx])
-            zc_peak = float(props["peak_heights"][idx])
-            rough_start = peak_pos - ROOT600_USEFUL_OFFSET
-            if rough_start < 0 or rough_start + BURST_SAMPLES > samples.size:
-                continue
-
+        for rough_start, init_score in candidates:
             start, cp_val = self._refine_start(samples, rough_start)
             if cp_val < self.cp_score_threshold:
                 continue
 
-            cfo_hz, cp_score = self._estimate_cfo(samples, start)
-            equalized, fd_zc_score, snr_db = self._extract_and_equalize(
-                samples, start, cfo_hz
+            frac_cfo_hz, cp_score = self._estimate_cfo(samples, start)
+            equalized, fd_zc_score, snr_db, total_cfo_hz = self._extract_and_equalize(
+                samples, start, frac_cfo_hz
             )
             # Dual-probe verification (both root600 AND root147 must correlate cleanly)
             if fd_zc_score < 0.45:
@@ -591,9 +687,9 @@ class DJIDroneIDDetector:
                     center_freq_hz=int(center_freq_hz),
                     timestamp=timestamp,
                     classification=classification,
-                    zc_score=max(zc_peak, fd_zc_score),
+                    zc_score=max(init_score, fd_zc_score),
                     cp_score=cp_score,
-                    cfo_hz=cfo_hz,
+                    cfo_hz=total_cfo_hz,
                     snr_db=snr_db,
                     crc24a_ok=crc24_ok,
                     dji_crc16_ok=crc16_ok,

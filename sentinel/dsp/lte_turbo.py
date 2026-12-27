@@ -13,12 +13,12 @@ from __future__ import annotations
 
 import numpy as np
 
-# 3GPP TS 36.212 Table 5.1.3-3 for K = 1408 (176 transport bytes = 173 payload + 3 CRC-24A)
+# 3GPP TS 36.212 Table 5.1.3-3 #104 for K = 1408 (176 transport bytes = 173 payload + 3 CRC-24A)
 LTE_K = 1408
 LTE_D = 1412  # K + 4 trellis termination slots
 LTE_E = 7200  # 6 OFDM data symbols * 600 subcarriers * 2 QPSK bits
-LTE_F1 = 155
-LTE_F2 = 44
+LTE_F1 = 43
+LTE_F2 = 88
 
 # 3GPP TS 36.212 Table 5.1.4-1 inter-column permutation for C_TC = 32
 _SUBBLOCK_PERM = (

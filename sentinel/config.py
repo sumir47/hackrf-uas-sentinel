@@ -25,7 +25,7 @@ class RFSettings(BaseModel):
         default=32, ge=0, le=62, description="Baseband VGA gain in dB (0-62 in 2 dB steps)."
     )
     droneid_dwell_ms: int = Field(
-        default=180,
+        default=350,
         ge=20,
         le=2000,
         description="Continuous dwell per DJI DroneID raster frequency (ms).",
@@ -48,6 +48,7 @@ class DJIDroneIDSettings(BaseModel):
     turbo_iterations: int = Field(default=8, ge=1, le=20)
     freqs_24ghz: list[int] = Field(
         default_factory=lambda: [
+            2_399_500_000,
             2_414_500_000,
             2_429_500_000,
             2_444_500_000,

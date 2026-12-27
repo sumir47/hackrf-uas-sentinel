@@ -7,6 +7,8 @@ import numpy as np
 from sentinel.dsp.lte_turbo import (
     LTE_D,
     LTE_E,
+    LTE_F1,
+    LTE_F2,
     LTE_K,
     _PI_IDX,
     append_crc24a,
@@ -18,9 +20,11 @@ from sentinel.dsp.lte_turbo import (
 )
 
 
-def test_qpp_interleaver_is_bijection():
+def test_qpp_interleaver_matches_3gpp_table_k1408():
+    assert (LTE_K, LTE_F1, LTE_F2) == (1408, 43, 88)
     assert _PI_IDX.size == LTE_K
     assert len(set(_PI_IDX.tolist())) == LTE_K
+    assert int(_PI_IDX[1]) == (43 + 88) % 1408
 
 
 def test_crc24a_remainder_is_zero():
